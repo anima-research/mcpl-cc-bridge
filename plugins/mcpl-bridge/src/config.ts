@@ -265,6 +265,9 @@ export function loadConfig(): { config: BridgeConfig; path: string | null } {
           throw new Error(`${path}: servers.${id}: wake.${k} must be an array of tag arrays`)
         }
       }
+      if (s.wake.holdCap !== undefined && (typeof s.wake.holdCap !== 'number' || !Number.isInteger(s.wake.holdCap) || s.wake.holdCap < 1)) {
+        throw new Error(`${path}: servers.${id}: wake.holdCap must be a positive integer`)
+      }
     }
     if (s.openChannels !== undefined && !(Array.isArray(s.openChannels) && s.openChannels.every(c => typeof c === 'string'))) {
       throw new Error(`${path}: servers.${id}: openChannels must be an array of channel ids`)

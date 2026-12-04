@@ -80,7 +80,8 @@ export class WakeGate {
 
   constructor(cfg: WakeConfig | undefined) {
     this.policy = resolveWakePolicy(cfg)
-    this.cap = Math.max(1, this.policy?.holdCap ?? DEFAULT_HOLD_CAP)
+    const rawCap = this.policy?.holdCap
+    this.cap = typeof rawCap === 'number' && Number.isFinite(rawCap) ? Math.max(1, Math.floor(rawCap)) : DEFAULT_HOLD_CAP
   }
 
   get heldCount(): number {

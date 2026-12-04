@@ -33,10 +33,11 @@ export async function adoptTokens(raw: RawConfig, opts: AdoptOptions): Promise<A
   const results: Adoption[] = []
   for (const [server, s] of Object.entries(raw.servers ?? {})) {
     if (opts.only && !opts.only.includes(server)) continue
+    if (!s || typeof s !== 'object') continue
     const t = s.transport
     if (!t || typeof t.token !== 'string' || t.access !== undefined) continue
     const p = aid1Payload(t.token)
-    if (!p || typeof p.sub !== 'string' || typeof p.aud !== 'string' || typeof p.iss !== 'string') continue
+    if (!p || typeof p.sub !== 'string' || !p.sub || typeof p.aud !== 'string' || !p.aud || typeof p.iss !== 'string' || !p.iss) continue
     results.push(await adoptOne(raw, server, t, { sub: p.sub, aud: p.aud, iss: p.iss, exp: aid1ExpiresAt(t.token) }, opts))
   }
   return results
@@ -86,10 +87,10 @@ async function adoptOne(raw: RawConfig, server: string, t: RawTransport, tok: { 
     }
   }
   const exp = tok.exp === null ? '' : tok.exp <= Date.now() ? `, expired ${rfc3339(tok.exp)}` : `, expires ${rfc3339(tok.exp)}`
-  const next = unknownKey
-    ? `On the home node ${tok.iss}, once: in data/principals.json, give ${tok.sub} "key": "${unknownKey}" and "${tok.aud}" in its "audiences". Then run this again.`
-    : audienceRefused
-      ? `On the home node ${tok.iss}, once: allow "${tok.aud}" in the "audiences" of ${tok.sub}. Then run this again.`
+  const next = audienceRefused
+    ? `On the home node ${tok.iss}, once: allow "${tok.aud}" in the "audiences" of ${tok.sub}. Then run this again.`
+    : unknownKey
+      ? `On the home node ${tok.iss}, once: in data/principals.json, give ${tok.sub} "key": "${unknownKey}" and "${tok.aud}" in its "audiences". Then run this again.`
       : `Run this again once ${tok.iss} answers, or with a key that is ${tok.sub}.`
   return { server, outcome: 'kept', detail: [`${server}: still on its token (${tok.sub}${exp}). No key here can renew it:`, ...notes.map(n => `  ${n}`), `  ${next}`].join('\n') }
 }

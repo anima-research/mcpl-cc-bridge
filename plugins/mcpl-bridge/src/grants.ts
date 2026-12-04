@@ -16,6 +16,7 @@ export function computeGrant(advertised: ReadonlySet<CapabilityPath>, policy: re
 }
 
 export function granted(grant: readonly string[], path: string): boolean {
+  if (!path || path.split('.').some(s => !s)) return false
   return grant.some(pat => capabilityPatternMatches(pat, path))
 }
 
@@ -36,8 +37,8 @@ const NON_CHANNEL_METHOD_CAPS: Record<string, string | null> = {
  * method is ungated, or undefined when the method is unknown/unsupported.
  */
 export function methodCapability(methodName: string): string | null | undefined {
-  if (methodName in NON_CHANNEL_METHOD_CAPS) return NON_CHANNEL_METHOD_CAPS[methodName]
-  if (methodName in CHANNEL_METHOD_CAPABILITIES) return CHANNEL_METHOD_CAPABILITIES[methodName]
+  if (Object.hasOwn(NON_CHANNEL_METHOD_CAPS, methodName)) return NON_CHANNEL_METHOD_CAPS[methodName]
+  if (Object.hasOwn(CHANNEL_METHOD_CAPABILITIES, methodName)) return CHANNEL_METHOD_CAPABILITIES[methodName]
   return undefined
 }
 

@@ -221,6 +221,7 @@ export class McplServerHandle {
   private pendingInference = new Map<string, PendingInference>()
   private manifestFetchAt = 0
   private isMcpl = false
+  private serverAdvertisedTools = false
   /** Credentials minted for this server's dials, reused across reconnects (access.ts DIAL_TTL). */
   private dialCache = new CredentialCache()
   /** The server turned the last credential down, or a reload was asked for: the next dial mints instead of reusing one. */
@@ -470,12 +471,17 @@ export class McplServerHandle {
       clearTimeout(this.recoveryTimer)
       this.recoveryTimer = null
     }
+    this.recovering = false
+    this.recoverAgain = false
+    this.manifestFetchAt = 0
+    this.serverAdvertisedTools = false
     this.connectedAt = null
     // Transport-epoch boundary: revoke all authority from the dead epoch (SPEC §5.3).
     this.grant = []
     this.featureSetsEnabled = []
     this.channels.clear()
     this.openChannels.clear()
+    this.opening.clear()
     this.manifestRevision = null
     for (const [, p] of this.pendingInference) p.reject({ code: ERR.CAPABILITY_DENIED, message: 'connection lost' })
     this.pendingInference.clear()
@@ -716,6 +722,7 @@ export class McplServerHandle {
     const caps: InitializeCapabilities = initResult.capabilities ?? {}
     const mcpl = extractMcpl(caps)
     this.isMcpl = mcpl != null
+    this.serverAdvertisedTools = caps.tools !== undefined && caps.tools !== null
     // RFC-014: a new connection — revs start over; its manifest declares toolsets.
     this.presence.beginConnection(mcpl as Record<string, unknown> | undefined, this.hintsAdvertised)
 
@@ -1059,10 +1066,12 @@ export class McplServerHandle {
       if (conn !== this.conn) return
       this.deliverChange({ changes: [...tools.changes, ...cs.changes], suggest: cs.suggest, notes: cs.notes })
     } finally {
-      this.recovering = false
-      if (this.recoverAgain) {
-        this.recoverAgain = false
-        this.scheduleRecovery()
+      if (conn === this.conn) {
+        this.recovering = false
+        if (this.recoverAgain) {
+          this.recoverAgain = false
+          this.scheduleRecovery()
+        }
       }
     }
   }
@@ -1203,6 +1212,10 @@ export class McplServerHandle {
         return
       }
       case 'push/event': {
+        if (!params || typeof params !== 'object' || Array.isArray(params)) {
+          deny(ERR.INVALID_PARAMS, 'push/event params must be an object')
+          return
+        }
         const p = params as PushEventParams & { hints?: unknown; toolset?: unknown; instance?: unknown }
         const tags = expandTags(p.tags)
         // origin is opaque to the spec, but chat-shaped producers put the
@@ -1217,9 +1230,10 @@ export class McplServerHandle {
         // producer's native id through the descriptors' address (discord-mcpl
         // sends several pushes with only the native id). '' when nothing maps.
         const from = this.channelFromOrigin(mcplChannel, native)
+        const regNative = from ? (this.channels.get(from)?.address as { channelId?: unknown } | undefined)?.channelId : undefined
         // Whitelist admission (openChannelsOnly / dmAllowlist) — §6.6: a
         // rejection is diagnostics for the server, nothing more.
-        const refused = this.refusal({ channelId: from, refs: [mcplChannel, native], isDm: tags.includes('chat:dm'), authorId: s(o.authorId) })
+        const refused = this.refusal({ channelId: from, refs: [mcplChannel, native, regNative == null ? '' : String(regNative)], isDm: tags.includes('chat:dm'), authorId: s(o.authorId) })
         if (refused) {
           console.error(`${this.id}: dropped push from ${refused}`)
           // Its hints were applied when it was read (r4 §6.1); the event is refused, the tool change is still told.
@@ -1310,8 +1324,13 @@ export class McplServerHandle {
         return
       }
       case 'channels/incoming': {
-        const p = (params ?? {}) as ChannelsIncomingParams
-        const results = (p.messages ?? []).map(m => {
+        if (!params || typeof params !== 'object' || Array.isArray(params)) {
+          deny(ERR.INVALID_PARAMS, 'channels/incoming params must be an object')
+          return
+        }
+        const p = params as ChannelsIncomingParams
+        const results = (Array.isArray(p.messages) ? p.messages : []).map(m => {
+          if (!m || typeof m !== 'object') return { messageId: '', accepted: false }
           const known = this.channels.has(m.channelId)
           if (!known) return { messageId: m.messageId, accepted: false }
           const tags = expandTags(m.tags)
@@ -1343,6 +1362,10 @@ export class McplServerHandle {
         return
       }
       case 'inference/request': {
+        if (!params || typeof params !== 'object' || Array.isArray(params)) {
+          deny(ERR.INVALID_PARAMS, 'inference/request params must be an object')
+          return
+        }
         const p = params as InferenceRequestParams
         const mode = this.cfg.inferenceRequest ?? 'channel'
         if (mode === 'deny' || id == null) {
@@ -1423,6 +1446,9 @@ export class McplServerHandle {
       r = (await conn.sendRequest('channels/open', params)) as ChannelsOpenResult
     } finally {
       this.opening.delete(channelId)
+    }
+    if (conn !== this.conn) {
+      return { channelId, label: this.labelOf(channelId), history: [], truncated: false, open: false }
     }
     if (!this.desiredOpen.has(channelId)) {
       // mcpl_close landed while the open was in flight: the explicit close
@@ -1580,6 +1606,7 @@ export class McplServerHandle {
     if (now - this.manifestFetchAt < 2000) return
     this.manifestFetchAt = now
     const manifest = (await conn.sendRequest('mcpl/manifest', {})) as Record<string, unknown>
+    if (conn !== this.conn) return
     let revision: string | null = null
     try {
       revision = manifestDigest(manifest)
@@ -1588,7 +1615,7 @@ export class McplServerHandle {
     } catch {}
     this.manifestRevision = revision
 
-    const advertised = advertisedCapabilitiesFromInitialize({ tools: {}, experimental: { mcpl: manifest as never } })
+    const advertised = advertisedCapabilitiesFromInitialize({ ...(this.serverAdvertisedTools ? { tools: {} } : {}), experimental: { mcpl: manifest as never } })
     const newGrant = computeGrant(advertised, this.policy)
     const removedPaths = this.grant.filter(g => !newGrant.includes(g))
     // Reduction applies atomically first, then tell (§6.7).
@@ -1599,13 +1626,27 @@ export class McplServerHandle {
     this.featureSetsEnabled = derivation.enabled.filter(name =>
       wanted.some(w => w === '*' || w === name || (w.endsWith('.*') && name.startsWith(w.slice(0, -1)))),
     )
+    let receipt: FeatureSetsUpdateResult | undefined
     try {
-      await conn.sendRequest('featureSets/update', {
+      receipt = (await conn.sendRequest('featureSets/update', {
         effectiveCapabilities: [...this.grant],
         enabled: this.featureSetsEnabled,
-      })
+      })) as FeatureSetsUpdateResult
     } catch (e) {
       this.log(`featureSets/update after manifest change failed: ${e instanceof Error ? e.message : e}`)
+    }
+    if (conn !== this.conn) return
+    if (receipt && receipt.accepted === false) {
+      this.log(`updated policy refused (${receipt.reason ?? 'no reason'}), fallback=${receipt.fallback}`)
+      if (receipt.fallback === 'close') {
+        this.lastError = 'server refused updated policy and asked to close'
+        this.teardown('disconnected')
+        this.scheduleReconnect()
+        return
+      }
+      this.grant = []
+      this.featureSetsEnabled = []
+      this.status = 'mcp-only'
     }
     if (removedPaths.length) this.log(`manifest change revoked: [${removedPaths.join(', ')}]`)
     // RFC-014 §5.1: toolset declarations live in the manifest (its `toolsets` domain).
@@ -1675,6 +1716,7 @@ export class McplServerHandle {
     } catch {
       return [] // fail-open
     }
+    if (conn !== this.conn) return []
     return (result?.contextInjections ?? []).filter(inj => {
       const ok =
         inj &&

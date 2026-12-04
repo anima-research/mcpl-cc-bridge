@@ -108,7 +108,8 @@ export class ToolPresence {
     this.rev = 0
     // r3 §6.1: hint _meta and tools/hints from a server that did not advertise toolHints are ignored.
     this.active = hostHints && !!mcpl && mcpl.toolHints === true
-    this.setManifest(this.active ? mcpl : null)
+    if (!this.active) this.deactivate()
+    else this.setManifest(mcpl)
   }
 
   /** Toolset declarations and the surface hint, from initialize or a manifest re-fetch. */
