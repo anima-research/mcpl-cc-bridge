@@ -11,7 +11,7 @@
  *   RFC-008 tool _meta passthrough and the bridge tools' declared classes.
  */
 import { spawn, spawnSync } from 'child_process'
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { BRIDGE_TOOL_CLASSES, META_TOOL_CLASSES, UNCLASSED_BRIDGE_TOOLS, UNCLASSED_META_TOOLS } from '../src/tool-classes'
@@ -36,8 +36,30 @@ const BUILD_FILE = join(TMP, 'build')
 writeFileSync(BUILD_FILE, 'v1')
 process.on('exit', () => rmSync(TMP, { recursive: true, force: true }))
 const EVENTS_FILE = join(TMP, 'events')
+// A stand-in `claude` ahead of the real one on PATH: the reply judge's model.
+// It wakes for a line that says WAKEWORD, and keeps what it was asked.
+const JUDGE_BIN = join(TMP, 'bin')
+const JUDGE_ASKED = join(TMP, 'judge-asked')
+mkdirSync(JUDGE_BIN)
+writeFileSync(
+  join(JUDGE_BIN, 'claude'),
+  [
+    '#!/bin/sh',
+    `ASKED="${JUDGE_ASKED}"`,
+    'printf "%s\n" "=== session=${CLAUDE_CODE_SESSION_ID:-unset} args=$*" >> "$ASKED"',
+    'IN="$(cat)"',
+    'printf "%s\n" "$IN" >> "$ASKED"',
+    'case "$(printf "%s" "$IN" | sed -n "/<new_events/,/<\\/new_events>/p")" in',
+    `  *WAKEWORD*) printf '%s\n' '{"type":"result","is_error":false,"result":"REPLY: the wake word was said"}' ;;`,
+    `  *) printf '%s\n' '{"type":"result","is_error":false,"result":"WAIT: nothing for the agent"}' ;;`,
+    'esac',
+    '',
+  ].join('\n'),
+)
+chmodSync(join(JUDGE_BIN, 'claude'), 0o755)
 const CHILD_ENV = {
   ...process.env,
+  PATH: `${JUDGE_BIN}:${process.env.PATH}`,
   TOY_EVENTS_FILE: EVENTS_FILE,
   CLAUDE_CODE_SESSION_ID: SESSION_KEY,
   MCPL_BRIDGE_CONFIG: CONFIG_COPY,
@@ -527,10 +549,58 @@ try {
     }
   }
 
-  // ── The hook socket carries long messages whole, both ways: each was cut at the socket's buffer (about 8 KB) ──
+  // ── Reply judge: a session rule sends the lobby's ordinary traffic to a small model (the stand-in on PATH) ──
   {
-    for (let i = 0; i < 30; i++) await request('tools/call', { name: 'toy__chatter', arguments: { text: `long held line ${i} ${'x'.repeat(280)}` } }) // held by toy's "chat" policy
-    await new Promise(r => setTimeout(r, 500))
+    type R = { isError?: boolean; content?: Array<{ text: string }> }
+    const call = async (name: string, a: Record<string, unknown> = {}) => (await request('tools/call', { name, arguments: a })) as R
+    const out = (r: R) => r?.content?.[0]?.text ?? ''
+    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+    const statusLine = async () => out(await call('mcpl_status')).split('\n').find(l => l.startsWith('toy: ')) ?? ''
+    const judged = () => (existsSync(JUDGE_ASKED) ? readFileSync(JUDGE_ASKED, 'utf8') : '')
+    const asks = () => judged().split('\n').filter(l => l.startsWith('=== ')).length
+    const toyWakes = (from: number) => notifications.slice(from).filter(n => n.method === 'notifications/claude/channel' && meta(n.params).server === 'toy')
+
+    const set = out(await call('mcpl_judge', { server: 'toy', instructions: 'I am the smoke test. Wake me for the wake word.', debounce_ms: 300, max_wait_ms: 3000 }))
+    ok(/^toy: deliveries tagged \[chat:ambient\] now go to the judge/.test(set), `mcpl_judge set this session's rule ("${set}")`)
+    ok(/judge \[chat:ambient\] \(this session\)/.test(await statusLine()), 'mcpl_status shows the rule')
+
+    const mark = notifications.length
+    await call('toy__chatter', { text: 'two people talking' })
+    for (let i = 0; i < 50 && asks() < 1; i++) await sleep(100)
+    await sleep(400)
+    ok(asks() === 1, 'the lobby went quiet and its batch went to the judge')
+    ok(toyWakes(mark).length === 0, 'WAIT: the session was not woken')
+    const waited = await statusLine()
+    ok(/asked 1: woke 0, waited 1/.test(waited) && /WAIT: nothing for the agent/.test(waited) && /held=/.test(waited), `mcpl_status shows the verdict and the held line ("${waited.replace(/^.*\| held=/, 'held=').slice(0, 160)}")`)
+
+    await call('toy__chatter', { text: 'a first line' })
+    await call('toy__chatter', { text: 'WAKEWORD, are you there?' })
+    const woke = await waitForChannel(p => meta(p).server === 'toy' && String(p.content).includes('WAKEWORD'), 'REPLY: the judge woke the session')
+    if (woke) {
+      const c = String(woke.content)
+      const end = c.indexOf('</held>')
+      ok(c.includes('<held server="toy"') && c.indexOf('two people talking') < end && c.indexOf('a first line') < end && c.indexOf('a first line') > c.indexOf('two people talking'), 'the batch that waited and the line before the wake word ride in ahead, in order of arrival')
+      ok(c.indexOf('WAKEWORD, are you there?') > end && c.endsWith('WAKEWORD, are you there?'), 'the wake is the line the judge was asked about last')
+      ok(asks() === 2 && toyWakes(mark).length === 1, 'two lines, one judgement, one wake')
+    }
+    const asked = judged()
+    ok(asked.includes('session=unset') && asked.includes('--setting-sources') && asked.includes('--tools') && asked.includes('--no-session-persistence'), 'the judge ran as a headless claude without the session id, settings or tools')
+    ok(
+      asked.includes('I am the smoke test. Wake me for the wake word.') && asked.includes('the agent called chatter {"text":"two people talking"}') && asked.includes('in Toy Lobby from toyhuman: two people talking'),
+      'the judge was shown the instructions, what the session did there and what it received',
+    )
+
+    const off = out(await call('mcpl_judge', { server: 'toy', off: true }))
+    ok(/judge rule is removed/.test(off), `mcpl_judge off ("${off}")`)
+    await call('toy__chatter', { text: 'after the judge' })
+    await sleep(900)
+    const after = await statusLine()
+    ok(asks() === 2 && toyWakes(mark).length === 1 && /held=1\b/.test(after), 'rule removed: the config holds ambient traffic again, unjudged')
+    ok(/judge off, asked 2: woke 1, waited 1/.test(after), 'mcpl_status keeps the judge\'s record after the rule is gone')
+
+    // ── The hook socket carries long messages whole, both ways: each was cut at the socket's buffer (about 8 KB) ──
+    for (let i = 0; i < 30; i++) await call('toy__chatter', { text: `long held line ${i} ${'x'.repeat(280)}` }) // held by toy's "chat" policy
+    await sleep(500)
     const started = Date.now()
     const relay = spawnSync('bun', ['run', join(ROOT, 'hooks', 'relay.ts')], {
       input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: SESSION_KEY, prompt: 'p'.repeat(40_000) }),

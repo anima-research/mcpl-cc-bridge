@@ -84,7 +84,8 @@ export type ServerConfig = {
    * When a delivery starts a turn. "all" (default): every push/event and
    * channels/incoming wakes the session. "chat": the loop-break preset (DMs
    * wake; a bot addressing the bot, and ambient traffic, are held for the next
-   * wake). Or an explicit { wake, hold, holdCap } rule set — see wake.ts.
+   * wake). Or an explicit { wake, judge, hold, holdCap } rule set — see
+   * wake.ts; a `judge` rule has a small model decide, batch by batch.
    */
   wake?: WakeConfig
   /**
@@ -256,7 +257,7 @@ export function loadConfig(): { config: BridgeConfig; path: string | null } {
     }
     if (s.grant !== undefined && !Array.isArray(s.grant)) throw new Error(`${path}: servers.${id}: grant must be an array when present (omit for the default grant; [] = plain MCP)`)
     if (s.wake !== undefined && s.wake !== 'all' && s.wake !== 'chat' && (typeof s.wake !== 'object' || s.wake === null || Array.isArray(s.wake))) {
-      throw new Error(`${path}: servers.${id}: wake must be "all", "chat", or a { wake, hold, holdCap } object`)
+      throw new Error(`${path}: servers.${id}: wake must be "all", "chat", or a { wake, judge, hold, holdCap } object`)
     }
     if (typeof s.wake === 'object' && s.wake !== null) {
       for (const k of ['wake', 'hold'] as const) {
@@ -264,6 +265,19 @@ export function loadConfig(): { config: BridgeConfig; path: string | null } {
         if (rules !== undefined && !(Array.isArray(rules) && rules.every(r => Array.isArray(r) && r.every(t => typeof t === 'string')))) {
           throw new Error(`${path}: servers.${id}: wake.${k} must be an array of tag arrays`)
         }
+      }
+      const judge: unknown = s.wake.judge
+      if (judge !== undefined) {
+        const ms = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+        const rule = (r: unknown) => {
+          if (typeof r !== 'object' || r === null) return false
+          const o = r as Record<string, unknown>
+          return (
+            Array.isArray(o.tags) && o.tags.length > 0 && o.tags.every(t => typeof t === 'string') && ms(o.debounceMs) &&
+            (o.maxWaitMs === undefined || ms(o.maxWaitMs)) && (o.instructions === undefined || typeof o.instructions === 'string')
+          )
+        }
+        if (!(Array.isArray(judge) && judge.every(rule))) throw new Error(`${path}: servers.${id}: wake.judge must be an array of { tags, debounceMs, maxWaitMs?, instructions? }`)
       }
     }
     if (s.openChannels !== undefined && !(Array.isArray(s.openChannels) && s.openChannels.every(c => typeof c === 'string'))) {

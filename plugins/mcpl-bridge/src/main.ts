@@ -21,12 +21,13 @@ import type { AccessAuditRecord } from './access'
 import { adoptCommand } from './adopt'
 import { isWs, loadConfig, resolveIdentity, staticToken, type BridgeConfig, type IdentityConfig, type ServerConfig } from './config'
 import { Identity } from './identity'
+import { RoomLog, makeJudge } from './judge'
 import { McplServerHandle, type IncomingDelivery } from './mcpl-host'
 import { META_TOOLS, META_TOOL_NAMES, callMetaTool, presenting } from './meta-tools'
 import { secrets } from './redact'
 import { drain, writeAll } from './sock-write'
 import { withBridgeClass } from './tool-classes'
-import { WakeGate } from './wake'
+import { WakeGate, type JudgeRule } from './wake'
 
 import { appendFileSync } from 'fs'
 const BRIDGE_DIR = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'mcpl-bridge')
@@ -113,6 +114,15 @@ let deliverToSession: (msg: IncomingDelivery) => void = msg => {
 
 const handles = new Map<string, McplServerHandle>()
 const gates = new Map<string, WakeGate>()
+/** What the session received from each server and did there: what a reply judge reads. */
+const rooms = new Map<string, RoomLog>()
+function roomOf(id: string): RoomLog {
+  let room = rooms.get(id)
+  if (!room) rooms.set(id, (room = new RoomLog()))
+  return room
+}
+/** Judge rules set with mcpl_judge: this session's, kept across a server's reconnects and reloads. */
+const sessionJudges = new Map<string, JudgeRule>()
 let toolsChangedTimer: ReturnType<typeof setTimeout> | null = null
 
 function scheduleToolsChanged(): void {
@@ -148,11 +158,14 @@ function makeHandle(id: string, serverCfg: ServerConfig, predecessor?: Promise<v
       issuer: () => identityFor(serverCfg),
       audit: writeAudit,
       renewCommand: () => adoptCommand(join(import.meta.dir, '..'), configPathUsed),
+      acted: (tool, args) => roomOf(id).acted(tool, secrets.scrubDeep(args)),
     },
     { disabled: !wantEnabled(id, serverCfg), predecessor },
   )
   handles.set(id, handle)
-  gates.set(id, new WakeGate(serverCfg.wake))
+  const gate = new WakeGate(serverCfg.wake, { judge: makeJudge(id, roomOf(id)), wake: wakeSession, log: line => log(`[${id}] ${line}`) })
+  gate.setJudge(sessionJudges.get(id) ?? null)
+  gates.set(id, gate)
   return handle
 }
 
@@ -252,7 +265,12 @@ async function reloadConfigInner(reason: string): Promise<ReloadResult> {
     const gone = handles.get(id)?.close()
     if (gone) exiting.set(id, gone)
     handles.delete(id)
+    gates.get(id)?.dispose()
     gates.delete(id)
+  }
+  for (const id of removed) {
+    rooms.delete(id)
+    sessionJudges.delete(id)
   }
   config = next.config
   const fresh = new Map<string, Promise<void>>()
@@ -434,6 +452,23 @@ const BRIDGE_TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'mcpl_judge',
+    description:
+      'Have a small model decide when a bridged MCPL server\'s traffic wakes you. Deliveries that match (by default a channel\'s ordinary traffic, chat:ambient) are gathered until the server has been quiet for debounce_ms, or for max_wait_ms at most; the judge then reads what you have received from the server and done there, the new deliveries and your instructions, and either wakes you with them or lets them wait in the <held> block of your next turn. Write the instructions as your own word to the judge: what you are called there, when you want to be woken, what should go by. Rules in the config that wake outright (a mention, a DM) still do, without the judge. Calling it again replaces the rule; off: true removes it. This session only. Each judgement is one short headless `claude -p` call to Haiku under your own login; if it fails you are woken. mcpl_status shows the rule and the last verdict.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string', description: 'bridged server id' },
+        instructions: { type: 'string', description: 'your word to the judge' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'deliveries carrying all of these tags go to the judge (default ["chat:ambient"])' },
+        debounce_ms: { type: 'number', description: 'quiet period before a batch is judged (default 2000)' },
+        max_wait_ms: { type: 'number', description: 'the longest a batch waits from its first delivery (default 15000)' },
+        off: { type: 'boolean', description: 'remove this session\'s judge rule for the server' },
+      },
+      required: ['server'],
+    },
+  },
+  {
     name: 'mcpl_answer',
     description: 'Answer a pending inference-request from a bridged MCPL server. Pass the request_id from the <channel kind="inference-request"> message and the completion text.',
     inputSchema: {
@@ -570,7 +605,8 @@ async function callToolInner(name: string, args: Record<string, unknown>): Promi
     if (name === 'mcpl_status') {
       const lines: string[] = []
       for (const [id, h] of handles) {
-        const held = gates.get(id)?.heldCount ?? 0
+        const gate = gates.get(id)!
+        const held = gate.heldCount
         if (h.disabled) {
           lines.push(`${id}: disabled (${sessionOverride.get(id) === false ? 'this session — mcpl_enable restarts it' : 'config — mcpl_enable starts it for this session'})${held ? ` | held=${held}` : ''}`)
           continue
@@ -587,7 +623,8 @@ async function callToolInner(name: string, args: Record<string, unknown>): Promi
             ` | tools=${h.tools.length}` +
             ` | channels=${h.channels.size}` +
             ` | open=[${open.join(', ') || '—'}]` +
-            (held > 0 ? ` | held=${held}` : '') +
+            (held > 0 ? ` | held=${held}${gate.judgingCount ? ` (${gate.judgingCount} with the judge)` : ''}` : '') +
+            (gate.judgeNote() ? ` | ${gate.judgeNote()}` : '') +
             (h.pendingInferenceIds.length ? ` | pending inference: ${h.pendingInferenceIds.join(', ')}` : '') +
             accessNote(id, h) +
             (h.presence.active ? ` | toolHints${h.presence.surface ? ' surface' : ''}: ${h.listedTools().length} listed, open=[${[...h.presence.openRecords().map(o => `${o.toolset}${o.instance ? `:${o.instance}` : ''}`), ...h.presence.openGroups].join(', ') || '—'}]` : '') +
@@ -723,6 +760,28 @@ async function callToolInner(name: string, args: Record<string, unknown>): Promi
       const r = await h.closeChannel(String(args.channel_id))
       return text(r.closed ? `closed ${r.label} (${r.channelId})` : `${r.label} (${r.channelId}) was not open (desired-open state cleared)`)
     }
+    if (name === 'mcpl_judge') {
+      const id = String(args.server)
+      const gate = gates.get(id)
+      if (!gate) return text(`unknown server: ${args.server}`, true)
+      if (args.off === true) {
+        const had = gate.judgeRule
+        sessionJudges.delete(id)
+        gate.setJudge(null)
+        return text(had ? `${id}: this session's judge rule is removed; what was waiting on it is held for your next turn` : `${id}: this session has no judge rule`)
+      }
+      const ms = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback)
+      const tags = Array.isArray(args.tags) && args.tags.length && args.tags.every(t => typeof t === 'string') ? (args.tags as string[]) : ['chat:ambient']
+      const instructions = typeof args.instructions === 'string' ? args.instructions.trim() : ''
+      const rule: JudgeRule = { tags, debounceMs: ms(args.debounce_ms, 2000), maxWaitMs: ms(args.max_wait_ms, 15_000), ...(instructions ? { instructions } : {}) }
+      sessionJudges.set(id, rule)
+      gate.setJudge(rule)
+      return text(
+        `${id}: deliveries tagged [${tags.join(' ')}] now go to the judge once the server has been quiet for ${rule.debounceMs} ms (${rule.maxWaitMs} ms at most)` +
+          (instructions ? '' : '; you gave no instructions, so it decides by its own defaults') +
+          '. Rules in the config that wake outright still do.',
+      )
+    }
     if (name === 'mcpl_answer') {
       const h = handles.get(String(args.server))
       if (!h) return text(`unknown server: ${args.server}`, true)
@@ -776,11 +835,24 @@ deliverToSession = raw => {
   // Scrubbed before the gate: a held delivery is shown later, by a wake or the prompt hook.
   const msg: IncomingDelivery = { ...raw, text: secrets.scrub(raw.text), meta: secrets.scrubDeep(raw.meta) }
   const gate = gates.get(msg.server)
-  if (gate && gate.decide(msg) === 'hold') {
+  if (msg.kind !== 'inference-request') roomOf(msg.server).received(msg)
+  const decision = gate ? gate.decide(msg) : 'wake'
+  if (gate && decision === 'hold') {
     gate.hold(msg)
     log(`[${msg.server}] held ${msg.kind} [${msg.meta.tags ?? 'no tags'}] — ${gate.heldCount} pending for the next wake`)
     return
   }
+  if (gate && decision !== 'wake') {
+    gate.judgeLater(msg, decision)
+    log(`[${msg.server}] ${msg.kind} [${msg.meta.tags ?? 'no tags'}] waits for the judge — ${gate.judgingCount} in its batches`)
+    return
+  }
+  wakeSession(msg)
+}
+
+/** Start a turn with this delivery, everything held for its server folded in ahead of it. */
+function wakeSession(msg: IncomingDelivery): void {
+  const gate = gates.get(msg.server)
   log(`[${msg.server}] wake ${msg.kind} [${msg.meta.tags ?? 'no tags'}] → notifications/claude/channel`)
   const meta: Record<string, string> = { server: msg.server, kind: msg.kind }
   for (const [k, v] of Object.entries(msg.meta)) {
@@ -794,6 +866,7 @@ deliverToSession = raw => {
   const heldCount = folds ? (gate?.heldCount ?? 0) : 0
   const held = folds ? (gate?.flush(msg.server) ?? '') : ''
   if (heldCount) meta.held = String(heldCount)
+  if (folds) rooms.get(msg.server)?.shown()
   const body = msg.text || '(empty message)'
   void mcp
     .notification({
@@ -923,7 +996,9 @@ async function handleHook(event: HookEvent): Promise<string> {
     // wake as any, and it keeps "held" from meaning "until someone pings me".
     for (const [id, gate] of gates) {
       const block = gate.flush(id)
-      if (block) parts.push(block)
+      if (!block) continue
+      parts.push(block)
+      rooms.get(id)?.shown()
     }
     for (const r of results) {
       if (r.status !== 'fulfilled') continue
