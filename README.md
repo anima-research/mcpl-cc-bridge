@@ -151,7 +151,8 @@ Notes:
 - `wake` — when a delivery starts a turn; see [Wake policy](#wake-policy).
   Default `"all"`.
 - `openOnAddressed` — open a closed channel when addressed there (default:
-  on when the wake policy holds `chat:ambient`, else off); see
+  on when the wake policy holds `chat:ambient` or sends it to the judge, else
+  off); see
   [Opening channels](#opening-channels).
 - `openChannelsOnly` — drop pushes from channels not in the open set (default
   `false`); see [Opening channels](#opening-channels).
@@ -387,7 +388,9 @@ has each of them ask its own judge about the same traffic.
 Claude Code gives an MCP server no way to ask a model, so each judgement is a
 headless `claude -p --model haiku` under the session's own login: no tools,
 no MCP servers, no settings (so no plugins or hooks), nothing saved, the
-prompt on stdin. One judgement runs at a time per server. It takes about two
+prompt on stdin. One judgement runs at a time per server, and what closes
+while it runs goes to the next one together, so a judge slower than the room
+falls behind by one question, not by a growing line of them. It takes about two
 seconds and a few thousand input tokens; in a room that never goes quiet that
 is several calls a minute for as long as the rule stands, so remove the rule
 when you leave. `mcpl_status` shows how many were asked and what they cost.
@@ -421,12 +424,15 @@ Being addressed in a closed channel can open it (`openOnAddressed`): a
 `push/event` tagged `chat:addressed` from a registered, closed channel
 triggers `channels/open`, so the conversation *between* mentions reaches the
 session instead of only the mentions. The default follows the wake policy:
-**on when the policy holds `chat:ambient`** (the `"chat"` preset, or a hold
-rule that catches ambient traffic from humans and bots alike), **off
-otherwise** — under `"wake": "all"` an implicit open would turn one mention
-into a wake per message for the rest of the session. Set it explicitly to
-override either way. The open lasts the session (it joins the desired-open
-set).
+**on when the policy keeps `chat:ambient` from waking outright** (the `"chat"`
+preset, or a `hold` or `judge` rule in the config that catches ambient traffic
+from humans and bots alike), **off otherwise** — under `"wake": "all"` an
+implicit open would turn one mention into a wake per message for the rest of
+the session. With a `judge` rule the opened room's traffic goes to the judge:
+a mention there starts the judge's calls for that room, for as long as it
+stays open. Only the config counts: a rule set with `mcpl_judge` is the
+session's and does not change this default. Set it explicitly to override
+either way. The open lasts the session (it joins the desired-open set).
 
 What an open channel delivers is the server's choice — discord-mcpl also
 starts sending reactions, edits and deletes for it. The bridge treats those as

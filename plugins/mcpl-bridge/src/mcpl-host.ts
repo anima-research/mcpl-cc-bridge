@@ -163,7 +163,7 @@ export class McplServerHandle {
   readonly prefix: string
   /** Operator policy patterns; the effective grant is advertised ∩ this. */
   readonly policy: readonly string[]
-  /** Effective openOnAddressed: the config's, else on exactly when the wake policy holds chat:ambient. */
+  /** Effective openOnAddressed: the config's, else on exactly when the wake policy holds chat:ambient or sends it to the judge. */
   readonly openOnAddressed: boolean
 
   status: 'connecting' | 'ready' | 'mcp-only' | 'disconnected' | 'disabled' | 'closed' = 'disconnected'

@@ -102,10 +102,12 @@ export type ServerConfig = {
    * addresses the agent, so everything said between two mentions is never
    * seen; once open, its ordinary traffic arrives as channels/incoming and the
    * wake policy decides whether that wakes or is held (`"wake": "chat"` holds
-   * it). Default: on when the server's wake policy HOLDS chat:ambient (the
-   * "chat" preset, or a hold rule matching it), off otherwise — under
-   * `"wake": "all"` an implicit open would turn one mention into a wake per
-   * message for the rest of the session. Set explicitly to override. Needs
+   * it). Default: on when the server's wake policy keeps chat:ambient from
+   * waking outright (the "chat" preset, or a hold or judge rule matching
+   * it), off otherwise — under `"wake": "all"` an implicit open would turn
+   * one mention into a wake per message for the rest of the session. A rule
+   * set with mcpl_judge is the session's and does not change this default.
+   * Set explicitly to override. Needs
    * channels.lifecycle in the grant. The open joins the session's desired-open
    * set (survives reconnects, not restarts — put the id in `openChannels` for
    * that).

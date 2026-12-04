@@ -188,6 +188,48 @@ test('judgements run one at a time, in the order their batches closed', async ()
   expect(most).toBe(1)
 })
 
+test('what closes while the judge is busy goes to it as one batch: a slow judge falls behind by one question', async () => {
+  const { asked, deliver } = gateWith(async () => {
+    await sleep(200)
+    return { reply: false, reason: '' }
+  })
+  deliver(msg('a')) // closes at ~30 ms; the judge is busy with it until ~230
+  await sleep(60)
+  deliver(msg('b')) // closes at ~90
+  await sleep(60)
+  deliver(msg('c')) // closes at ~150
+  await sleep(450)
+  expect(asked).toEqual([['a'], ['b', 'c']])
+})
+
+test('lines that arrive in the same millisecond keep their order, whatever became of each', async () => {
+  const forA: JudgeRule = { tags: ['t:a'], debounceMs: 30 }
+  const forB: JudgeRule = { tags: ['t:b'], debounceMs: 30 }
+  const { gate, woke, deliver } = gateWith(() => ({ reply: true, reason: '' }), { judge: [forA, forB], hold: [['t:h']] })
+  // One request's worth: no clock tick between them.
+  deliver(msg('first', 't:a'))
+  deliver(msg('second', 't:h'))
+  deliver(msg('third', 't:b'))
+  deliver(msg('fourth', 't:a'))
+  await sleep(80)
+  // REPLY for either rule's batch wakes with the newest line of all, the rest held in order.
+  expect(woke).toEqual(['fourth'])
+  const block = gate.flush('room')
+  expect(block.indexOf('first')).toBeLessThan(block.indexOf('second'))
+  expect(block.indexOf('second')).toBeLessThan(block.indexOf('third'))
+  expect(block).not.toContain('fourth')
+
+  const quiet = gateWith(() => ({ reply: false, reason: '' }), { judge: [forA, forB], hold: [['t:h']] })
+  quiet.deliver(msg('first', 't:a'))
+  quiet.deliver(msg('second', 't:h'))
+  quiet.deliver(msg('third', 't:b'))
+  quiet.deliver(msg('fourth', 't:a'))
+  const all = quiet.gate.flush('room')
+  const order = ['first', 'second', 'third', 'fourth'].map(w => all.indexOf(w))
+  expect(order).toEqual([...order].sort((x, y) => x - y))
+  expect(order.every(i => i >= 0)).toBe(true)
+})
+
 test("the session's own rule comes before the config's, and removing it holds what waited on it", async () => {
   const { gate, asked, deliver } = gateWith(() => ({ reply: false, reason: '' }), 'chat')
   expect(gate.decide(msg('hi'))).toBe('hold')

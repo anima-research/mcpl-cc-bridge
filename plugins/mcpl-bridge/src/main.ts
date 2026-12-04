@@ -992,18 +992,21 @@ async function handleHook(event: HookEvent): Promise<string> {
     turnIndex++
     currentInferenceId = `${conversationId}-t${turnIndex}`
     for (const h of ready) h.lifecycle({ inferenceId: currentInferenceId, conversationId, turnIndex, phase: 'started' })
-    const results = await Promise.allSettled(
-      ready.map(h => h.beforeInference(event.prompt ?? '', currentInferenceId!, conversationId, turnIndex).then(inj => ({ h, inj }))),
-    )
     const parts: string[] = []
     // Held deliveries reach the user's turn too — a user prompt is as good a
     // wake as any, and it keeps "held" from meaning "until someone pings me".
+    // Taken before the servers are asked, which can take seconds: a batch
+    // that closed meanwhile would be judged, and could wake, for lines this
+    // turn is about to show.
     for (const [id, gate] of gates) {
       const block = gate.flush(id)
       if (!block) continue
       parts.push(block)
       rooms.get(id)?.shown()
     }
+    const results = await Promise.allSettled(
+      ready.map(h => h.beforeInference(event.prompt ?? '', currentInferenceId!, conversationId, turnIndex).then(inj => ({ h, inj }))),
+    )
     for (const r of results) {
       if (r.status !== 'fulfilled') continue
       for (const inj of r.value.inj) {

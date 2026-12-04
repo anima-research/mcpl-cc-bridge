@@ -108,19 +108,28 @@ export type JudgeDeps = {
   log(line: string): void
 }
 
-/** Deliveries gathered for one judge rule: gathering, queued for the judge, or with it. */
-type Batch = { rule: JudgeRule; items: HeldDelivery[]; firstAt: number; timer: ReturnType<typeof setTimeout> | null; stop: AbortController }
+/**
+ * A delivery in the gate's keeping, with its place in the order of arrival.
+ * The clock cannot order them: several messages of one request share a
+ * millisecond.
+ */
+type Entry = HeldDelivery & { seq: number }
+
+/** Deliveries gathered for one judge rule: gathering, waiting their turn with the judge, or with it. */
+type Batch = { rule: JudgeRule; items: Entry[]; firstAt: number; timer: ReturnType<typeof setTimeout> | null; stop: AbortController }
 
 const DEFAULT_HOLD_CAP = 50
 /** A judge rule's longest wait when it names none. */
 export const DEFAULT_MAX_WAIT_MS = 15_000
 
-const byArrival = (a: HeldDelivery, b: HeldDelivery) => (a.heldAt < b.heldAt ? -1 : a.heldAt > b.heldAt ? 1 : 0)
+const byArrival = (a: Entry, b: Entry) => a.seq - b.seq
 
 export class WakeGate {
   private readonly policy: WakePolicy | null
   private readonly cap: number
-  private held: HeldDelivery[] = []
+  private held: Entry[] = []
+  /** The next delivery's place in the order of arrival. */
+  private seq = 0
   /** Entries evicted past the cap since the last flush — reported, not hidden. */
   private evicted = 0
   /** This session's own judge rule (mcpl_judge), ahead of the policy's. */
@@ -129,8 +138,9 @@ export class WakeGate {
   private open = new Set<Batch>()
   /** The batch each rule is still gathering. */
   private gathering = new Map<JudgeRule, Batch>()
-  /** One judgement at a time per server, in the order the batches closed. */
-  private queue: Promise<void> = Promise.resolve()
+  /** Batches that have closed and wait their turn: one judgement at a time per server. */
+  private closed: Batch[] = []
+  private running = false
   private asked = 0
   private woke = 0
   private failed = 0
@@ -199,10 +209,10 @@ export class WakeGate {
   }
 
   hold(d: IncomingDelivery): void {
-    this.keep({ delivery: d, heldAt: new Date().toISOString() })
+    this.keep({ delivery: d, heldAt: new Date().toISOString(), seq: this.seq++ })
   }
 
-  private keep(item: HeldDelivery): void {
+  private keep(item: Entry): void {
     this.held.push(item)
     this.held.sort(byArrival)
     while (this.held.length > this.cap) {
@@ -220,15 +230,44 @@ export class WakeGate {
       this.gathering.set(rule, b)
       this.open.add(b)
     }
-    b.items.push({ delivery: d, heldAt: new Date(now).toISOString() })
+    b.items.push({ delivery: d, heldAt: new Date(now).toISOString(), seq: this.seq++ })
     const batch = b
     const wait = Math.min(rule.debounceMs, batch.firstAt + (rule.maxWaitMs ?? DEFAULT_MAX_WAIT_MS) - now)
     if (batch.timer) clearTimeout(batch.timer)
     batch.timer = setTimeout(() => {
       batch.timer = null
       this.gathering.delete(rule)
-      this.queue = this.queue.then(() => this.ask(batch))
+      this.closed.push(batch)
+      void this.run()
     }, Math.max(0, wait))
+  }
+
+  /**
+   * Ask the judge about what has closed, one question at a time. Everything
+   * of one rule that closed while the judge was busy goes to it as one batch:
+   * a judge slower than the room falls behind by one question, not by a
+   * growing line of them.
+   */
+  private async run(): Promise<void> {
+    if (this.running) return
+    this.running = true
+    try {
+      while (this.closed.length) {
+        const rule = this.closed[0]!.rule
+        const waiting = this.closed.filter(b => b.rule === rule && this.open.has(b)) // not those a wake or a user turn has shown since
+        this.closed = this.closed.filter(b => b.rule !== rule)
+        const batch = waiting.shift()
+        if (!batch) continue
+        for (const other of waiting) {
+          batch.items.push(...other.items)
+          this.open.delete(other)
+        }
+        batch.items.sort(byArrival)
+        await this.ask(batch).catch(e => this.deps?.log(`judge batch failed: ${e instanceof Error ? e.message : e}`))
+      }
+    } finally {
+      this.running = false
+    }
   }
 
   private async ask(b: Batch): Promise<void> {
@@ -258,7 +297,7 @@ export class WakeGate {
     // What arrived for the judge while it was thinking is shown with this wake
     // too. The newest line of them all is the one that wakes, so the <held>
     // block above it reads in order and nothing newer sits there as context.
-    const later: HeldDelivery[] = []
+    const later: Entry[] = []
     for (const other of [...this.open]) {
       this.drop(other)
       later.push(...other.items)
@@ -299,7 +338,7 @@ export class WakeGate {
    * context block in order of arrival; empty string when there is nothing.
    */
   flush(server: string): string {
-    const waiting: HeldDelivery[] = []
+    const waiting: Entry[] = []
     for (const b of [...this.open]) {
       this.drop(b)
       waiting.push(...b.items)
