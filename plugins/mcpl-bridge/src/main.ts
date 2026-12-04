@@ -24,6 +24,7 @@ import { Identity } from './identity'
 import { McplServerHandle, type IncomingDelivery } from './mcpl-host'
 import { META_TOOLS, META_TOOL_NAMES, callMetaTool, presenting } from './meta-tools'
 import { secrets } from './redact'
+import { drain, writeAll } from './sock-write'
 import { withBridgeClass } from './tool-classes'
 import { WakeGate } from './wake'
 
@@ -999,11 +1000,13 @@ function bindSocket(steal = false): boolean {
               log(`socket op failed: ${e instanceof Error ? e.message : e}`)
             }
             try {
-              if (reply) socket.write(reply)
-              socket.end()
+              // All of it before the end: a reply longer than the socket's buffer was cut there.
+              if (reply) writeAll(socket, reply, () => socket.end())
+              else socket.end()
             } catch {}
           })()
         },
+        drain,
         open(socket) {
           socket.data = { buf: '' }
         },
@@ -1037,8 +1040,9 @@ function socketRoundtrip(payload: string, timeoutMs: number, path: string = sock
       unix: path,
       socket: {
         open(s) {
-          s.write(payload)
+          writeAll(s, payload)
         },
+        drain,
         data(_s, d) {
           chunks.push(Buffer.from(d))
         },

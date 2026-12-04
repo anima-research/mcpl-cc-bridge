@@ -10,7 +10,7 @@
  *   server lifecycle (config "disabled", mcpl_enable / mcpl_disable, hot reload).
  *   RFC-008 tool _meta passthrough and the bridge tools' declared classes.
  */
-import { spawn } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -525,6 +525,25 @@ try {
       child3.kill()
       rmSync(corpse, { force: true })
     }
+  }
+
+  // ── The hook socket carries long messages whole, both ways: each was cut at the socket's buffer (about 8 KB) ──
+  {
+    for (let i = 0; i < 30; i++) await request('tools/call', { name: 'toy__chatter', arguments: { text: `long held line ${i} ${'x'.repeat(280)}` } }) // held by toy's "chat" policy
+    await new Promise(r => setTimeout(r, 500))
+    const started = Date.now()
+    const relay = spawnSync('bun', ['run', join(ROOT, 'hooks', 'relay.ts')], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: SESSION_KEY, prompt: 'p'.repeat(40_000) }),
+      env: CHILD_ENV,
+      encoding: 'utf8',
+    })
+    const took = Date.now() - started
+    let context = ''
+    try {
+      context = (JSON.parse(relay.stdout) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext
+    } catch {}
+    ok(took < 5000 && context.includes('TOY-CONTEXT'), `a 40 KB prompt reaches the adapter through the relay and is answered (${took} ms)`)
+    ok(relay.stdout.length > 9000 && (context.match(/long held line \d+ /g) ?? []).length === 30, `a <held> block longer than the socket's buffer arrives whole (${relay.stdout.length} bytes)`)
   }
 
   // ── Second instance (CC double-spawn) becomes a forwarding replica ──
