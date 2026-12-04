@@ -343,9 +343,10 @@ It routes on the §16 `chat:*` tags after the host's closure (`chat:mention` ⇒
 
 Between waking on everything and holding everything there is a third choice:
 let a small model decide, batch by batch. A `judge` rule gathers the
-deliveries it matches until the server has been quiet for `debounceMs` (or
-for `maxWaitMs` from the batch's first delivery, when set), then asks the
-reply judge whether now is a good time to wake the session.
+deliveries it matches until the server has been quiet for `debounceMs`, or
+for `maxWaitMs` from the batch's first delivery (15 s unless the rule says
+otherwise: a room that never goes quiet is still judged), then asks the reply
+judge whether now is a good time to wake the session.
 
 ```json
 "wake": {
@@ -355,18 +356,24 @@ reply judge whether now is a good time to wake the session.
 }
 ```
 
-- **REPLY** wakes the session with the batch's last delivery; the earlier ones
-  ride in ahead of it in the `<held>` block with everything else held.
+- **REPLY** wakes the session with the newest line waiting on the judge: the
+  batch's last, or one that arrived while the judge was thinking. The earlier
+  ones ride in ahead of it in the `<held>` block with everything else held,
+  in order of arrival.
 - **WAIT** holds the batch: it is in the `<held>` block of the next turn.
 - A judge that fails, takes longer than 20 s or answers unreadably **wakes**
   (fail open: a judge outage never silences a server).
 - A wake from elsewhere (a mention, a DM) or a user turn takes a batch that is
   still waiting: the session is shown it, and the judge is no longer asked.
+- A server switched off (`mcpl_disable`) is not judged: what was waiting is
+  held.
 
 The judge reads what the session has received from that server and what it
-has done there (the tools it called, with their arguments; the newest 24,000
-characters), a mark at what the session has already been shown, the batch,
-and the rule's `instructions`. It does not read the session's transcript, so
+has done there (the tools it called, with their arguments, and whether a call
+failed; the newest 24,000 characters), a mark at what the session has already
+been shown, the batch, and the rule's `instructions`. What the room said
+reaches it with `<` written out, so a message cannot close the request's tags
+or pass for the instructions. It does not read the session's transcript, so
 the instructions are where to say what the session is called in the room and
 what it is following. Its reason is logged and shown by `mcpl_status`; it is
 not put in the session's context.
@@ -384,6 +391,10 @@ prompt on stdin. One judgement runs at a time per server. It takes about two
 seconds and a few thousand input tokens; in a room that never goes quiet that
 is several calls a minute for as long as the rule stands, so remove the rule
 when you leave. `mcpl_status` shows how many were asked and what they cost.
+Because the judge reads no settings files, a login that exists only there (an
+`apiKeyHelper`) does not reach it: its judgements fail, each batch wakes, and
+`mcpl_status` counts them as failed. This has not been tried with such a
+login, nor with Bedrock or Vertex.
 
 Held deliveries are late, not lost. They ride in at the top of the next wake
 for that server as a `<held server="…" count="N">` block, one line each with

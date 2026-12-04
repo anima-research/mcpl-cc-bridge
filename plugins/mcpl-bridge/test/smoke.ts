@@ -601,9 +601,11 @@ try {
     // ── The hook socket carries long messages whole, both ways: each was cut at the socket's buffer (about 8 KB) ──
     for (let i = 0; i < 30; i++) await call('toy__chatter', { text: `long held line ${i} ${'x'.repeat(280)}` }) // held by toy's "chat" policy
     await sleep(500)
+    // Not ASCII: the prompt crosses the socket in several chunks, and a character cut by a chunk's edge must still arrive.
+    const prompt = 'привет, 世界! '.repeat(3000)
     const started = Date.now()
     const relay = spawnSync('bun', ['run', join(ROOT, 'hooks', 'relay.ts')], {
-      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: SESSION_KEY, prompt: 'p'.repeat(40_000) }),
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: SESSION_KEY, prompt }),
       env: CHILD_ENV,
       encoding: 'utf8',
     })
@@ -612,8 +614,27 @@ try {
     try {
       context = (JSON.parse(relay.stdout) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext
     } catch {}
-    ok(took < 5000 && context.includes('TOY-CONTEXT'), `a 40 KB prompt reaches the adapter through the relay and is answered (${took} ms)`)
+    ok(took < 5000 && context.includes('TOY-CONTEXT'), `a ${Math.round(Buffer.byteLength(prompt) / 1024)} KB prompt reaches the adapter through the relay and is answered (${took} ms)`)
+    // The server's own log line reaches this test through the adapter's stderr, a moment after the hook has answered.
+    const whole = new RegExp(`toy: beforeInference: .*chars=${prompt.length} replaced=0`)
+    for (let i = 0; i < 20 && !whole.test(stderr1); i++) await sleep(250)
+    ok(whole.test(stderr1), 'and reaches the server whole: every character, none replaced')
     ok(relay.stdout.length > 9000 && (context.match(/long held line \d+ /g) ?? []).length === 30, `a <held> block longer than the socket's buffer arrives whole (${relay.stdout.length} bytes)`)
+
+    // ── A server switched off while its lines wait on the judge: they are held, the judge is not asked, nothing wakes ──
+    const toy2Wakes = (from: number) => notifications.slice(from).filter(n => n.method === 'notifications/claude/channel' && meta(n.params).server === 'toy2' && String(n.params.content).includes('said just before the switch'))
+    await call('mcpl_judge', { server: 'toy2', debounce_ms: 700 })
+    const asksBefore = asks()
+    const mark2 = notifications.length
+    await call('toy2__chatter', { text: 'said just before the switch' })
+    await sleep(150)
+    const waiting = out(await call('mcpl_status')).split('\n').find(l => l.startsWith('toy2: ')) ?? ''
+    const switched = out(await call('mcpl_disable', { server: 'toy2' }))
+    await sleep(1300)
+    ok(/with the judge/.test(waiting) && /held deliver/.test(switched), `the line was waiting on the judge, and mcpl_disable keeps it ("${switched}")`)
+    ok(asks() === asksBefore && toy2Wakes(mark2).length === 0, 'the judge was not asked for a disabled server, and nothing woke')
+    await call('mcpl_judge', { server: 'toy2', off: true })
+    await call('mcpl_enable', { server: 'toy2' })
   }
 
   // ── Second instance (CC double-spawn) becomes a forwarding replica ──

@@ -243,7 +243,9 @@ function handle(msg: Json) {
     }
     case 'context/beforeInference': {
       const userMessage = params.userMessage
-      log(`beforeInference: userMessage=${JSON.stringify(userMessage).slice(0, 80)}`)
+      // The length and the count of replacement characters: what a message decoded chunk by chunk loses.
+      const whole = String(userMessage ?? '')
+      log(`beforeInference: userMessage=${JSON.stringify(userMessage).slice(0, 80)} chars=${whole.length} replaced=${(whole.match(/�/g) ?? []).length}`)
       respond(id, {
         featureSet: 'toy',
         contextInjections: [

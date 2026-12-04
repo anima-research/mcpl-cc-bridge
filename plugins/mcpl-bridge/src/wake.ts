@@ -16,8 +16,10 @@
  *
  * A `judge` rule gathers its deliveries into a batch, as a debounce would, and
  * when the batch closes asks a small model (judge.ts) whether to wake the
- * session with it. REPLY wakes with the batch's last delivery, the earlier
- * ones folded in ahead of it with everything else held; WAIT holds the batch.
+ * session with it. REPLY wakes with the newest delivery waiting on the judge
+ * (the batch's last, or one that arrived while the judge was thinking), the
+ * earlier ones folded in ahead of it with everything else held; WAIT holds
+ * the batch.
  * A judge that fails wakes (fail open). A wake from elsewhere, or a user turn,
  * takes a batch that is still waiting: the session has been shown it, so the
  * judge is no longer asked.
@@ -36,7 +38,7 @@ export type JudgeRule = {
   tags: WakeRule
   /** Quiet period (ms) before the batch is judged. */
   debounceMs: number
-  /** The longest (ms) a batch waits from its first delivery, even while more keep arriving. Left out: only the quiet period closes it. */
+  /** The longest (ms) a batch waits from its first delivery, even while more keep arriving (default 15000): a room that never goes quiet is still judged. */
   maxWaitMs?: number
   /** The session's own word to the judge: when it wants to be woken and what should go by. */
   instructions?: string
@@ -110,6 +112,8 @@ export type JudgeDeps = {
 type Batch = { rule: JudgeRule; items: HeldDelivery[]; firstAt: number; timer: ReturnType<typeof setTimeout> | null; stop: AbortController }
 
 const DEFAULT_HOLD_CAP = 50
+/** A judge rule's longest wait when it names none. */
+export const DEFAULT_MAX_WAIT_MS = 15_000
 
 const byArrival = (a: HeldDelivery, b: HeldDelivery) => (a.heldAt < b.heldAt ? -1 : a.heldAt > b.heldAt ? 1 : 0)
 
@@ -165,9 +169,17 @@ export class WakeGate {
   setJudge(rule: JudgeRule | null): void {
     const old = this.sessionJudge
     this.sessionJudge = rule
-    if (!old) return
+    if (old) this.holdWaiting(old)
+  }
+
+  /**
+   * Take what is waiting on the judge out of its hands and hold it: one rule's
+   * batches, or all of them (the server was switched off: nothing of it is
+   * judged, and nothing of it wakes).
+   */
+  holdWaiting(rule?: JudgeRule): void {
     for (const b of [...this.open]) {
-      if (b.rule !== old) continue
+      if (rule && b.rule !== rule) continue
       this.drop(b)
       for (const item of b.items) this.keep(item)
     }
@@ -210,7 +222,7 @@ export class WakeGate {
     }
     b.items.push({ delivery: d, heldAt: new Date(now).toISOString() })
     const batch = b
-    const wait = Math.min(rule.debounceMs, rule.maxWaitMs === undefined ? Infinity : batch.firstAt + rule.maxWaitMs - now)
+    const wait = Math.min(rule.debounceMs, batch.firstAt + (rule.maxWaitMs ?? DEFAULT_MAX_WAIT_MS) - now)
     if (batch.timer) clearTimeout(batch.timer)
     batch.timer = setTimeout(() => {
       batch.timer = null
@@ -239,9 +251,22 @@ export class WakeGate {
     this.last = { at: Date.now(), reply: verdict.reply, reason: verdict.reason }
     const cost = verdict.costUsd !== undefined ? `, $${verdict.costUsd.toFixed(4)}` : ''
     this.deps.log(`judge [${b.rule.tags.join(' ')}] ${b.items.length} deliver${b.items.length === 1 ? 'y' : 'ies'} → ${verdict.reply ? 'REPLY' : 'WAIT'}: ${verdict.reason} (${Date.now() - started} ms${cost})`)
-    const waker = verdict.reply ? b.items.pop() : undefined
-    for (const item of b.items) this.keep(item)
-    if (waker) this.deps.wake(waker.delivery)
+    if (!verdict.reply) {
+      for (const item of b.items) this.keep(item)
+      return
+    }
+    // What arrived for the judge while it was thinking is shown with this wake
+    // too. The newest line of them all is the one that wakes, so the <held>
+    // block above it reads in order and nothing newer sits there as context.
+    const later: HeldDelivery[] = []
+    for (const other of [...this.open]) {
+      this.drop(other)
+      later.push(...other.items)
+    }
+    const lines = [...b.items, ...later].sort(byArrival)
+    const waker = lines.pop()!
+    for (const item of lines) this.keep(item)
+    this.deps.wake(waker.delivery)
   }
 
   /** Take a batch out of the judge's hands: its timer, its request in flight. */
@@ -262,7 +287,8 @@ export class WakeGate {
     const rules = [...(this.sessionJudge ? [`[${this.sessionJudge.tags.join(' ')}] (this session)`] : []), ...(this.policy?.judge ?? []).map(r => `[${r.tags.join(' ')}]`)]
     if (!rules.length && !this.asked) return ''
     const s = Math.round((now - (this.last?.at ?? now)) / 1000)
-    const spent = this.spent ? `, about $${this.spent.toFixed(2)} at API prices` : ''
+    // A judgement costs a fraction of a cent: two decimals would read "$0.00" for the first dozen.
+    const spent = this.spent ? `, about $${this.spent.toFixed(this.spent < 1 ? 3 : 2)} at API prices` : ''
     const record = this.asked ? `, asked ${this.asked}: woke ${this.woke}, waited ${this.asked - this.woke - this.failed}${this.failed ? `, failed ${this.failed} (woke)` : ''}${spent}` : ''
     const last = this.last ? `; last ${s < 120 ? `${s}s` : `${Math.round(s / 60)}m`} ago ${this.last.reply ? 'REPLY' : 'WAIT'}: ${this.last.reason}` : ''
     return `judge ${rules.join(', ') || 'off'}${record}${last}`

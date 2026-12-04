@@ -88,6 +88,8 @@ export type HostCallbacks = {
   renewCommand?(): string
   /** The session called one of the server's tools, or published into one of its channels (the reply judge's record of what it did there). */
   acted?(tool: string, args: unknown): void
+  /** That call failed, or what it published was not delivered. */
+  actFailed?(tool: string): void
 }
 
 /** What Bun's `ws` says when the server answers an upgrade with anything but 101. */
@@ -1636,8 +1638,16 @@ export class McplServerHandle {
    */
   async callTool(name: string, args: unknown, opts: { instance?: string } = {}): Promise<unknown> {
     const conn = this.liveConn()
+    // Noted as it starts, where it belongs among what the room said; a failure is noted after, so the record does not credit the session with what never happened.
     this.cb.acted?.(name, args ?? {})
-    const result = await conn.sendRequest('tools/call', { name, arguments: args ?? {}, ...(opts.instance ? { _meta: { 'mcpl/instance': opts.instance } } : {}) }, REQUEST_TIMEOUTS.call)
+    let result: unknown
+    try {
+      result = await conn.sendRequest('tools/call', { name, arguments: args ?? {}, ...(opts.instance ? { _meta: { 'mcpl/instance': opts.instance } } : {}) }, REQUEST_TIMEOUTS.call)
+    } catch (e) {
+      this.cb.actFailed?.(name)
+      throw e
+    }
+    if ((result as { isError?: unknown } | null)?.isError === true) this.cb.actFailed?.(name)
     return this.withChange(conn, result)
   }
 
@@ -1646,11 +1656,19 @@ export class McplServerHandle {
     if (!granted(this.grant, 'channels.publish')) throw new Error(`${this.id}: channels.publish not granted`)
     const channelId = this.resolveChannel(ref)
     this.cb.acted?.('mcpl_send', { channel: this.labelOf(channelId) || channelId, text })
-    return conn.sendRequest('channels/publish', {
-      conversationId: 'claude-code',
-      channelId,
-      content: [textContent(text)],
-    })
+    let result: unknown
+    try {
+      result = await conn.sendRequest('channels/publish', {
+        conversationId: 'claude-code',
+        channelId,
+        content: [textContent(text)],
+      })
+    } catch (e) {
+      this.cb.actFailed?.('mcpl_send')
+      throw e
+    }
+    if (!(result as { delivered?: unknown } | null)?.delivered) this.cb.actFailed?.('mcpl_send')
+    return result
   }
 
   /**

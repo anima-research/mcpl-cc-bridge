@@ -21,7 +21,7 @@ import type { AccessAuditRecord } from './access'
 import { adoptCommand } from './adopt'
 import { isWs, loadConfig, resolveIdentity, staticToken, type BridgeConfig, type IdentityConfig, type ServerConfig } from './config'
 import { Identity } from './identity'
-import { RoomLog, makeJudge } from './judge'
+import { RoomLog, brief, makeJudge } from './judge'
 import { McplServerHandle, type IncomingDelivery } from './mcpl-host'
 import { META_TOOLS, META_TOOL_NAMES, callMetaTool, presenting } from './meta-tools'
 import { secrets } from './redact'
@@ -158,7 +158,9 @@ function makeHandle(id: string, serverCfg: ServerConfig, predecessor?: Promise<v
       issuer: () => identityFor(serverCfg),
       audit: writeAudit,
       renewCommand: () => adoptCommand(join(import.meta.dir, '..'), configPathUsed),
-      acted: (tool, args) => roomOf(id).acted(tool, secrets.scrubDeep(args)),
+      // Cut before the scrub: the redactor would otherwise scan every byte of a file passed as an argument.
+      acted: (tool, args) => roomOf(id).acted(tool, secrets.scrubDeep(brief(args))),
+      actFailed: tool => roomOf(id).failed(tool),
     },
     { disabled: !wantEnabled(id, serverCfg), predecessor },
   )
@@ -184,6 +186,8 @@ function applyEnabled(id: string, want: boolean): Promise<void> | null {
     makeHandle(id, config.servers[id])
     return null
   }
+  // Switched off: what was waiting on the judge is held. Nothing of a disabled server is judged, and nothing of it wakes.
+  if (!want) gates.get(id)?.holdWaiting()
   return want ? h.enable() : h.disable()
 }
 
@@ -1060,13 +1064,13 @@ function bindSocket(steal = false): boolean {
       unix: sockPath,
       socket: {
         data(socket, data) {
-          const buf = ((socket.data as { buf?: string })?.buf ?? '') + data.toString()
-          const nl = buf.indexOf('\n')
-          if (nl === -1) {
-            socket.data = { buf }
-            return
-          }
-          const line = buf.slice(0, nl)
+          // One decoder for the connection: a long message arrives in several chunks, and a character can straddle two of them.
+          const state = (socket.data ??= { buf: '', decoder: new TextDecoder() }) as { buf: string; decoder: TextDecoder }
+          state.buf += state.decoder.decode(data, { stream: true })
+          const nl = state.buf.indexOf('\n')
+          if (nl === -1) return
+          const line = state.buf.slice(0, nl)
+          state.buf = ''
           void (async () => {
             let reply = ''
             try {
@@ -1083,7 +1087,7 @@ function bindSocket(steal = false): boolean {
         },
         drain,
         open(socket) {
-          socket.data = { buf: '' }
+          socket.data = { buf: '', decoder: new TextDecoder() }
         },
         error() {},
       },
