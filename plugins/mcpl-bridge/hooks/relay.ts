@@ -16,6 +16,7 @@
 import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
+import { drain, writeAll } from '../src/sock-write'
 
 const SOCK_DIR = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'mcpl-bridge')
 
@@ -97,8 +98,10 @@ try {
       unix: sock,
       socket: {
         open(s) {
-          s.write(JSON.stringify({ kind: 'hook', event }) + '\n')
+          // All of it: a prompt longer than the socket's buffer was cut, and the adapter waited for its end.
+          writeAll(s, JSON.stringify({ kind: 'hook', event }) + '\n')
         },
+        drain,
         data(_s, data) {
           chunks.push(Buffer.from(data))
         },

@@ -31,6 +31,8 @@ export const BRIDGE_TOOL_CLASSES: Readonly<Record<string, readonly ToolClass[]>>
   // Start / stop configured servers for the session.
   mcpl_enable: ['control'],
   mcpl_disable: ['control'],
+  // The session's own instructions to its reply judge — no one's messages.
+  mcpl_judge: ['control'],
 }
 
 /** Deliberately unclassed: hosts handle these as the most restrictive class. */

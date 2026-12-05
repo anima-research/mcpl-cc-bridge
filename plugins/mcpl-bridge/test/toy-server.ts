@@ -221,6 +221,7 @@ function handle(msg: Json) {
           ...(BUILD !== null
             ? [{ name: 'build', description: 'The build this process started with (toy).', inputSchema: { type: 'object', properties: {} } }]
             : []),
+          { name: 'chatter', description: 'Someone says a line in the toy lobby: ordinary channel traffic (toy).', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } },
         ],
       })
       return
@@ -229,6 +230,12 @@ function handle(msg: Json) {
       if (name === 'ping') {
         const echo = (params.arguments as Json | undefined)?.echo
         respond(id, { content: [{ type: 'text', text: `pong${echo ? ` ${echo}` : ''}` }] })
+      } else if (name === 'chatter') {
+        const said = String((params.arguments as Json | undefined)?.text ?? '')
+        void request('channels/incoming', {
+          messages: [{ channelId: 'toy:lobby', messageId: `toy-c${++seq}`, author: { id: 'u2', name: 'toyhuman' }, timestamp: new Date().toISOString(), content: [{ type: 'text', text: said }], tags: ['chat:ambient', 'chat:from-human'] }],
+        })
+        respond(id, { content: [{ type: 'text', text: 'said' }] })
       } else if (name === 'build' && BUILD !== null) {
         respond(id, { content: [{ type: 'text', text: `build ${BUILD} pid ${process.pid}` }] })
       } else respondError(id, -32602, `unknown tool ${name}`)
@@ -236,7 +243,9 @@ function handle(msg: Json) {
     }
     case 'context/beforeInference': {
       const userMessage = params.userMessage
-      log(`beforeInference: userMessage=${JSON.stringify(userMessage).slice(0, 80)}`)
+      // The length and the count of replacement characters: what a message decoded chunk by chunk loses.
+      const whole = String(userMessage ?? '')
+      log(`beforeInference: userMessage=${JSON.stringify(userMessage).slice(0, 80)} chars=${whole.length} replaced=${(whole.match(/�/g) ?? []).length}`)
       respond(id, {
         featureSet: 'toy',
         contextInjections: [

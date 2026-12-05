@@ -11,6 +11,8 @@ adapter process is simultaneously:
    - `mcpl_send` — `channels/publish` into a registered channel
    - `mcpl_open` / `mcpl_close` — `channels/open` / `channels/close` on a
      registered channel (subscribe to / leave its ordinary traffic)
+   - `mcpl_judge` — have a small model decide when a server's ordinary
+     traffic wakes the session. See [Judge rules](#judge-rules)
    - `mcpl_enable` / `mcpl_disable` — start / stop configured servers for the
      session; `mcpl_reload` — re-read the config, and with `server` hot-reload
      servers (respawn / redial). See [Managing servers](#managing-servers-from-the-session)
@@ -149,7 +151,8 @@ Notes:
 - `wake` — when a delivery starts a turn; see [Wake policy](#wake-policy).
   Default `"all"`.
 - `openOnAddressed` — open a closed channel when addressed there (default:
-  on when the wake policy holds `chat:ambient`, else off); see
+  on when the wake policy holds `chat:ambient` or sends it to the judge, else
+  off); see
   [Opening channels](#opening-channels).
 - `openChannelsOnly` — drop pushes from channels not in the open set (default
   `false`); see [Opening channels](#opening-channels).
@@ -331,11 +334,70 @@ It routes on the §16 `chat:*` tags after the host's closure (`chat:mention` ⇒
   A mention or reply carrying no `chat:from-*` tag still wakes — a producer
   that doesn't say who spoke is outside the rule's reach.
 - an object — your own rules, each an AND-set of tags, `wake` checked before
-  `hold`, default wake:
+  `judge`, `judge` before `hold`, default wake:
 
   ```json
   "wake": { "wake": [["chat:dm"], ["chat:mention"]], "hold": [["chat:ambient"]], "holdCap": 100 }
   ```
+
+### Judge rules
+
+Between waking on everything and holding everything there is a third choice:
+let a small model decide, batch by batch. A `judge` rule gathers the
+deliveries it matches until the server has been quiet for `debounceMs`, or
+for `maxWaitMs` from the batch's first delivery (15 s unless the rule says
+otherwise: a room that never goes quiet is still judged), then asks the reply
+judge whether now is a good time to wake the session.
+
+```json
+"wake": {
+  "wake": [["chat:addressed"]],
+  "judge": [{ "tags": ["chat:ambient"], "debounceMs": 2000, "maxWaitMs": 15000,
+              "instructions": "I am called Claude here. Wake me when someone asks me something or the talk turns to the build; let talk between others go by." }]
+}
+```
+
+- **REPLY** wakes the session with the newest line waiting on the judge: the
+  batch's last, or one that arrived while the judge was thinking. The earlier
+  ones ride in ahead of it in the `<held>` block with everything else held,
+  in order of arrival.
+- **WAIT** holds the batch: it is in the `<held>` block of the next turn.
+- A judge that fails, takes longer than 20 s or answers unreadably **wakes**
+  (fail open: a judge outage never silences a server).
+- A wake from elsewhere (a mention, a DM) or a user turn takes a batch that is
+  still waiting: the session is shown it, and the judge is no longer asked.
+- A server switched off (`mcpl_disable`) is not judged: what was waiting is
+  held.
+
+The judge reads what the session has received from that server and what it
+has done there (the tools it called, with their arguments, and whether a call
+failed; the newest 24,000 characters), a mark at what the session has already
+been shown, the batch, and the rule's `instructions`. What the room said
+reaches it with `<` written out, so a message cannot close the request's tags
+or pass for the instructions. It does not read the session's transcript, so
+the instructions are where to say what the session is called in the room and
+what it is following. Its reason is logged and shown by `mcpl_status`; it is
+not put in the session's context.
+
+A session sets its own rule with `mcpl_judge {server, instructions, tags?,
+debounce_ms?, max_wait_ms?}` (`off: true` removes it). It is checked ahead of
+the config's judge rules, lasts the session, and leaves the config file alone:
+the file is shared by every session that resolves it, and a judge rule there
+has each of them ask its own judge about the same traffic.
+
+Claude Code gives an MCP server no way to ask a model, so each judgement is a
+headless `claude -p --model haiku` under the session's own login: no tools,
+no MCP servers, no settings (so no plugins or hooks), nothing saved, the
+prompt on stdin. One judgement runs at a time per server, and what closes
+while it runs goes to the next one together, so a judge slower than the room
+falls behind by one question, not by a growing line of them. It takes about two
+seconds and a few thousand input tokens; in a room that never goes quiet that
+is several calls a minute for as long as the rule stands, so remove the rule
+when you leave. `mcpl_status` shows how many were asked and what they cost.
+Because the judge reads no settings files, a login that exists only there (an
+`apiKeyHelper`) does not reach it: its judgements fail, each batch wakes, and
+`mcpl_status` counts them as failed. This has not been tried with such a
+login, nor with Bedrock or Vertex.
 
 Held deliveries are late, not lost. They ride in at the top of the next wake
 for that server as a `<held server="…" count="N">` block, one line each with
@@ -362,12 +424,15 @@ Being addressed in a closed channel can open it (`openOnAddressed`): a
 `push/event` tagged `chat:addressed` from a registered, closed channel
 triggers `channels/open`, so the conversation *between* mentions reaches the
 session instead of only the mentions. The default follows the wake policy:
-**on when the policy holds `chat:ambient`** (the `"chat"` preset, or a hold
-rule that catches ambient traffic from humans and bots alike), **off
-otherwise** — under `"wake": "all"` an implicit open would turn one mention
-into a wake per message for the rest of the session. Set it explicitly to
-override either way. The open lasts the session (it joins the desired-open
-set).
+**on when the policy keeps `chat:ambient` from waking outright** (the `"chat"`
+preset, or a `hold` or `judge` rule in the config that catches ambient traffic
+from humans and bots alike), **off otherwise** — under `"wake": "all"` an
+implicit open would turn one mention into a wake per message for the rest of
+the session. With a `judge` rule the opened room's traffic goes to the judge:
+a mention there starts the judge's calls for that room, for as long as it
+stays open. Only the config counts: a rule set with `mcpl_judge` is the
+session's and does not change this default. Set it explicitly to override
+either way. The open lasts the session (it joins the desired-open set).
 
 What an open channel delivers is the server's choice — discord-mcpl also
 starts sending reactions, edits and deletes for it. The bridge treats those as
@@ -532,6 +597,13 @@ archipelago-home issuer it starts itself (temp dirs, free port, killed by pid):
 
 ```bash
 MCPL_ACCESS_E2E_ISSUER=/path/to/archipelago-home bun test test/access-e2e.test.ts
+```
+
+The reply judge's tests use a stand-in `claude` on PATH. One test asks the
+real model, under the login of whoever runs it (two short Haiku calls):
+
+```bash
+JUDGE_LIVE=1 bun test test/judge.test.ts
 ```
 
 The RFC-014 tests run against the real go-mcpl from surfaces-mcpl (stdio and
